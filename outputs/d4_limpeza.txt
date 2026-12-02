@@ -1,0 +1,70 @@
+
+==================================================================
+D4 — Limpeza: quem remove o que ficou velho
+==================================================================
+
+--- 0. Não há versão velha na memória para limpar (contraste com VACUUM)
+redis> FLUSHALL
+OK
+redis> HSET inmet:A320:2026-11-12T10 estacao A320 ts 2026-11-12T10:00 temp 27.9
+(integer) 3
+errors: 0, replies: 10000
+MEMORY USAGE da leitura: antes=99 B, depois de 10.000 updates=99 B  (nenhuma tupla morta)
+
+--- (a) O que envelhece é o LOG: compactação com BGREWRITEAOF
+aof_current_size antes : 650230 bytes  (10.001 comandos para 1 chave)
+$ ls -l /data/appendonlydir
+total 644
+-rw------- 1 redis redis     88 Dec  2 20:30 appendonly.aof.5.base.rdb
+-rw------- 1 redis redis 650142 Dec  2 20:30 appendonly.aof.5.incr.aof
+-rw------- 1 redis redis    107 Dec  2 20:30 appendonly.aof.manifest
+redis> BGREWRITEAOF
+Background append only file rewriting started
+aof_current_size depois: 176 bytes  -> redução de 3694.5x
+$ ls -l /data/appendonlydir; cat /data/appendonlydir/appendonly.aof.manifest
+total 8
+-rw------- 1 redis redis 176 Dec  2 20:30 appendonly.aof.6.base.rdb
+-rw------- 1 redis redis   0 Dec  2 20:30 appendonly.aof.6.incr.aof
+-rw------- 1 redis redis 107 Dec  2 20:30 appendonly.aof.manifest
+file appendonly.aof.6.base.rdb seq 6 type b
+file appendonly.aof.6.incr.aof seq 6 type i startoffset 839654
+aof_rewrites:3
+# o rewrite roda num processo filho (fork + copy-on-write); a thread principal não para.
+
+--- (b) Expiração ativa: 100.000 chaves com TTL de 2 s, sem ninguém lê-las
+redis> CONFIG GET hz
+1) "hz"
+2) "10"
+errors: 0, replies: 100000
+t=0.0s  DBSIZE=100001  expired_keys=0  used_memory=9274720
+t=0.5s  DBSIZE=100001  expired_keys=0  used_memory=9274720
+t=1.3s  DBSIZE=100001  expired_keys=0  used_memory=9274720
+t=2.1s  DBSIZE=23  expired_keys=99999  used_memory=1412128
+t=2.9s  DBSIZE=1  expired_keys=100000  used_memory=1412128
+t=3.6s  DBSIZE=1  expired_keys=100000  used_memory=1412128
+t=4.4s  DBSIZE=1  expired_keys=100000  used_memory=1412128
+t=5.2s  DBSIZE=1  expired_keys=100000  used_memory=1412128
+t=6.0s  DBSIZE=1  expired_keys=100000  used_memory=1412128
+expired_stale_perc:4.48
+expire_cycle_cpu_milliseconds:58
+# o serverCron amostra chaves com TTL e remove as vencidas aos poucos (expiração ativa).
+
+--- (c) Eviction: maxmemory 30 MB + allkeys-lru e 100.000 chaves de 1 KB (~100 MB)
+redis> FLUSHALL
+OK
+redis> CONFIG SET maxmemory 30mb
+OK
+redis> CONFIG SET maxmemory-policy allkeys-lru
+OK
+errors: 0, replies: 100000
+chaves escritas=100000  DBSIZE=22610  evicted_keys=77409
+used_memory_human=30.00M  maxmemory_human=30.00M
+redis> EXISTS ev:1
+(integer) 0
+redis> EXISTS ev:100000
+(integer) 1
+# LRU aproximado: amostra maxmemory-samples chaves e expulsa a mais ociosa (campo lru de 24 bits do redisObject).
+redis> CONFIG SET maxmemory 0
+OK
+redis> FLUSHALL
+OK

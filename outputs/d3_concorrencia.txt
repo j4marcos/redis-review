@@ -1,0 +1,86 @@
+
+==================================================================
+D3 — Concorrência e versões (A e B: 27.9 -> 28.4)
+==================================================================
+
+--- 1. Cenário A/B com MULTI/EXEC (o envelope)
+A> HSET inmet:A320:2026-11-12T10 estacao A320 ts 2026-11-12T10:00 temp 27.9
+   (integer) 3
+A> OBJECT ENCODING inmet:A320:2026-11-12T10
+   "listpack"
+A> MEMORY USAGE inmet:A320:2026-11-12T10
+   (integer) 99                           # bytes antes
+A> MULTI
+   "OK"
+A> HSET inmet:A320:2026-11-12T10 temp 28.4
+   "QUEUED"                               # só enfileirado no buffer da conexão A
+B> HGET inmet:A320:2026-11-12T10 temp
+   "27.9"                                 # nada aplicado ainda
+A> EXEC
+   1) (integer) 0                         # 0 = campo existente sobrescrito
+B> HGET inmet:A320:2026-11-12T10 temp
+   "28.4"                                 # B vê o novo valor; 27.9 deixou de existir
+A> MEMORY USAGE inmet:A320:2026-11-12T10
+   (integer) 99                           # bytes depois: mesma chave, nenhuma versão extra
+A> OBJECT ENCODING inmet:A320:2026-11-12T10
+   "listpack"                             # mutado no lugar dentro do listpack
+
+--- 2. Dois escritores com lacre otimista (WATCH)
+B> WATCH inmet:A320:2026-11-12T10
+   "OK"                                   # "me avise se alguém mexer nesta chave"
+B> HGET inmet:A320:2026-11-12T10 temp
+   "27.9"
+A> HSET inmet:A320:2026-11-12T10 temp 28.4
+   (integer) 0                            # A escreve no meio
+B> MULTI
+   "OK"
+B> HSET inmet:A320:2026-11-12T10 temp 30.0
+   "QUEUED"
+B> EXEC
+   (nil)                                  # transação de B descartada: a chave mudou
+B> HGET inmet:A320:2026-11-12T10 temp
+   "28.4"
+
+--- 3. Dois escritores SEM lacre: vale o último a ser atendido
+A> HSET inmet:A320:2026-11-12T10 temp 28.4
+   (integer) 0
+B> HSET inmet:A320:2026-11-12T10 temp 30.0
+   (integer) 0
+A> HGET inmet:A320:2026-11-12T10 temp
+   "30.0"                                 # a escrita de A foi sobrescrita sem aviso
+
+--- 4. Lost update: 2 clientes x 5000 incrementos 'ler -> somar -> gravar'
+   get+set  esperado=10000 final=5041  perdidos=4959  retries_watch=0     tempo=0.47s
+   watch    esperado=10000 final=10000 perdidos=0     retries_watch=9360  tempo=2.26s
+   incr     esperado=10000 final=10000 perdidos=0     retries_watch=0     tempo=0.19s
+
+--- 5. Atendente único: um comando lento bloqueia TODOS os clientes
+A> DEBUG SLEEP 1.5      (em outra conexão)
+B> PING                 -> PONG depois de 1401 ms (normalmente < 1 ms)
+B> PING                 -> PONG depois de 0.20 ms (sem ninguém na fila)
+
+--- 6. Mesmo timestamp no tipo time series: regra de conflito, não versões
+A> TS.CREATE inmet:A320:temp DUPLICATE_POLICY BLOCK
+   "OK"
+A> TS.ADD inmet:A320:temp 1794488400000 27.9
+   (integer) 1794488400000
+B> TS.ADD inmet:A320:temp 1794488400000 28.4
+   (error) ERR TSDB: Error at upsert, update is not supported when DUPLICATE_POLICY is set to BLOCK mode # BLOCK rejeita o segundo escritor
+A> TS.ALTER inmet:A320:temp DUPLICATE_POLICY LAST
+   "OK"
+B> TS.ADD inmet:A320:temp 1794488400000 28.4
+   (integer) 1794488400000                # LAST sobrescreve a amostra no chunk
+A> TS.RANGE inmet:A320:temp - +
+   1) 1) (integer) 1794488400000
+      2) "28.4"
+
+--- 7. Onde fica a versão antiga? Em lugar nenhum da memória; no AOF só há COMANDOS
+# comandos do AOF incremental que tocam a leitura (o EXEC abortado de B não aparece):
+HSET inmet:A320:2026-11-12T10 estacao A320 ts 2026-11-12T10:00 temp 27.9
+HSET inmet:A320:2026-11-12T10 temp 28.4
+HSET inmet:A320:2026-11-12T10 temp 27.9
+HSET inmet:A320:2026-11-12T10 temp 28.4
+HSET inmet:A320:2026-11-12T10 temp 28.4
+HSET inmet:A320:2026-11-12T10 temp 30.0
+# (a transação de A tinha uma única escrita: o Redis a propaga sem MULTI/EXEC)
+# 27.9 existe no log só como argumento de comandos antigos; o próximo BGREWRITEAOF (D4) o descarta.

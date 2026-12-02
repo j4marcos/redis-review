@@ -1,0 +1,4 @@
+data: 2026-12-02T17:29:46-03:00
+host: Linux 7.0.0-44-generic x86_64
+Redis server v=8.4.8 sha=00000000:1 malloc=jemalloc-5.3.0 bits=64 build=892319ae37db688f
+módulos: name timeseries ver 80416 path /usr/local/lib/redis/modules//redistimeseries.so args  name bf ver 80409 path /usr/local/lib/redis/modules//redisbloom.so args  name search ver 80410 path /usr/local/lib/redis/modules//redisearch.so args  name vectorset ver 1 path  args  name ReJSON ver 80402 path /usr/local/lib/redis/modules//rejson.so args 

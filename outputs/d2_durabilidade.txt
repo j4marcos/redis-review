@@ -1,0 +1,119 @@
+
+==================================================================
+D2 — Escrita e durabilidade (AOF multi-part + kill -9)
+==================================================================
+
+--- 1. Configuração de durabilidade
+redis> CONFIG GET appendonly
+1) "appendonly"
+2) "yes"
+redis> CONFIG GET appendfsync
+1) "appendfsync"
+2) "everysec"
+redis> FLUSHALL
+OK
+redis> BGREWRITEAOF
+Background append only file rewriting started
+$ cat /data/appendonlydir/appendonly.aof.manifest; ls -l /data/appendonlydir
+file appendonly.aof.3.base.rdb seq 3 type b
+file appendonly.aof.3.incr.aof seq 3 type i startoffset 520
+total 8
+-rw------- 1 redis redis  88 Dec  2 20:29 appendonly.aof.3.base.rdb
+-rw------- 1 redis redis   0 Dec  2 20:29 appendonly.aof.3.incr.aof
+-rw------- 1 redis redis 104 Dec  2 20:29 appendonly.aof.manifest
+
+--- 2. O log crescendo: 10.000 leituras (A320, uma por minuto)
+tamanho do incr.aof antes : 0 bytes
+redis> HSET inmet:A320:2026-11-12T10 estacao A320 ts 2026-11-12T10:00 temp 27.9
+(integer) 3
+All data transferred. Waiting for the last reply...
+Last reply received from server.
+errors: 0, replies: 10000
+tamanho do incr.aof depois: 799036 bytes  (+799036 B, ~79 B por HSET)
+aof_enabled:1
+aof_last_write_status:ok
+aof_current_size:799124
+aof_base_size:88
+aof_delayed_fsync:0
+# últimos comandos no log (formato RESP):
+estacao^M$
+$4^M$
+A320^M$
+$4^M$
+temp^M$
+$4^M$
+29.3^M$
+*6^M$
+$4^M$
+HSET^M$
+$17^M$
+inmet:A320:m10000^M$
+$7^M$
+estacao^M$
+$4^M$
+A320^M$
+$4^M$
+temp^M$
+$4^M$
+20.4^M$
+
+
+--- 3. Última escrita confirmada e kill -9 imediatamente depois
+redis> SET ultima_escrita 17:29:55.193284092
+OK
+redis> DBSIZE
+(integer) 10002
+$ docker kill --signal=SIGKILL rr-redis      # SIGKILL no PID 1 = redis-server
+estado=exited exit_code=137
+
+--- 4. Recuperação: reinicia e reaplica base + incrementais do manifesto
+$ docker compose start redis
+1:M 02 Dec 2026 20:29:55.708 * DB loaded from incr file appendonly.aof.3.incr.aof: 0.010 seconds
+1:M 02 Dec 2026 20:29:55.708 * DB loaded from append only file: 0.010 seconds
+1:M 02 Dec 2026 20:29:55.708 * Opening AOF incr file appendonly.aof.3.incr.aof on server start
+1:M 02 Dec 2026 20:29:55.708 * Ready to accept connections tcp
+redis> DBSIZE
+(integer) 10002
+redis> HGET inmet:A320:2026-11-12T10 temp
+"27.9"
+redis> GET ultima_escrita
+"17:29:55.193284092"
+# kill -9 mata o processo, mas o write() já entregou os bytes ao kernel: nada perdido.
+# appendfsync everysec só perde até ~1 s se a MÁQUINA (kernel) cair antes do fsync.
+
+--- 5. redis-check-aof e um AOF com cauda truncada (simula escrita parcial)
+$ redis-check-aof /data/appendonlydir/appendonly.aof.manifest 2>&1 | tail -3
+AOF analyzed: filename=appendonly.aof.3.incr.aof, size=799095, ok_up_to=799095, ok_up_to_line=130030, diff=0
+INCR AOF appendonly.aof.3.incr.aof is valid
+All AOF files and manifest are valid
+redis> SET depois_do_restart 1
+OK
+$ truncate -s -5 <incr.aof>     # corta 5 bytes do último comando (container parado)
+0x           c31b3: Expected \r\n, got: 000d
+AOF analyzed: filename=appendonly.aof.3.incr.aof, size=799157, ok_up_to=799118, ok_up_to_line=130040, diff=39
+AOF appendonly.aof.3.incr.aof is not valid. Use the --fix option to try fixing it.
+1:M 02 Dec 2026 20:29:58.000 * DB loaded from base file appendonly.aof.3.base.rdb: 0.000 seconds
+1:M 02 Dec 2026 20:29:58.009 # !!! Truncating the AOF appendonly.aof.3.incr.aof at offset 799118 !!!
+1:M 02 Dec 2026 20:29:58.009 # AOF appendonlydir/appendonly.aof.3.incr.aof loaded anyway because aof-load-truncated is enabled
+1:M 02 Dec 2026 20:29:58.009 * DB loaded from incr file appendonly.aof.3.incr.aof: 0.009 seconds
+1:M 02 Dec 2026 20:29:58.009 * DB loaded from append only file: 0.010 seconds
+1:M 02 Dec 2026 20:29:58.009 * Ready to accept connections tcp
+redis> DBSIZE
+(integer) 10002
+redis> EXISTS depois_do_restart
+(integer) 0
+# aof-load-truncated=yes: o comando incompleto é descartado e o servidor sobe com o prefixo válido.
+
+--- 6. Contraprova: mesmo engine só com RDB (snapshot), sem AOF
+redis-rdb> FLUSHALL
+OK
+errors: 0, replies: 1000
+redis-rdb> SAVE   # foto do quadro com 1000 chaves
+OK
+errors: 0, replies: 500
+redis-rdb> DBSIZE
+1500
+$ docker kill --signal=SIGKILL rr-redis-rdb
+redis-rdb> DBSIZE   # após restart
+1000
+# as 500 escritas posteriores ao último snapshot foram perdidas: sem log, não há redo.

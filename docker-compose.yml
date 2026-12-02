@@ -1,0 +1,27 @@
+# Redis 8.4 (Query Engine, JSON, Time Series e Bloom já vêm no core da imagem oficial)
+# Configuração passada por linha de comando para ficar explícita e versionada.
+services:
+  redis:
+    image: redis:8.4.8
+    container_name: rr-redis
+    ports: ["127.0.0.1:6380:6379"]          # usado pelo cliente Python do D3
+    command:
+      - redis-server
+      - --appendonly yes                      # D2: AOF ligado
+      - --appendfsync everysec                # fsync em background a cada 1 s
+      - --save ""                             # sem snapshots RDB automáticos (isola o efeito do AOF)
+      - --auto-aof-rewrite-percentage 0       # sem rewrite automático: D2/D4 controlam quando compactar
+      - --enable-debug-command yes            # DEBUG OBJECT / DEBUG SLEEP
+      - --protected-mode no
+    volumes: ["aofdata:/data"]
+
+  # Contraprova do D2: mesma engine só com snapshot RDB (sem AOF)
+  redis-rdb:
+    image: redis:8.4.8
+    container_name: rr-redis-rdb
+    command: [redis-server, --appendonly no, --save ""]
+    volumes: ["rdbdata:/data"]
+
+volumes:
+  aofdata: { name: rr-aofdata }
+  rdbdata: { name: rr-rdbdata }

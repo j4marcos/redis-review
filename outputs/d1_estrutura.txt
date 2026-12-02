@@ -1,0 +1,122 @@
+
+==================================================================
+D1 — Estrutura física da leitura (A320, 10h, temp = 27.9)
+==================================================================
+
+--- 1. A leitura modelada como HASH (uma chave por estação+hora)
+redis> FLUSHALL
+OK
+redis> HSET inmet:A320:2026-11-12T10 estacao A320 ts 2026-11-12T10:00 temp 27.9
+(integer) 3
+redis> TYPE inmet:A320:2026-11-12T10
+hash
+redis> OBJECT ENCODING inmet:A320:2026-11-12T10
+"listpack"
+redis> MEMORY USAGE inmet:A320:2026-11-12T10
+(integer) 99
+redis> DEBUG OBJECT inmet:A320:2026-11-12T10
+Value at:0x7a8bd1184390 refcount:1 encoding:listpack serializedlength:57 lru:1081275 lru_seconds_idle:0
+
+--- 2. Os bytes do listpack (DUMP = payload RDB: tipo + listpack + versão RDB + CRC64)
+# listpack = [total_bytes:4][num_elems:2] { [enc+len][dados][backlen] }... [0xFF]
+$ redis-cli --raw DUMP inmet:A320:2026-11-12T10 | od -A d -t x1z
+0000000 10 38 38 00 00 00 06 00 87 65 73 74 61 63 61 6f  >.88......estacao<
+0000016 08 84 41 33 32 30 05 82 74 73 03 90 32 30 32 36  >..A320..ts..2026<
+0000032 2d 31 31 2d 31 32 54 31 30 3a 30 30 11 84 74 65  >-11-12T10:00..te<
+0000048 6d 70 05 84 32 37 2e 39 05 ff 0c 00 aa 85 f0 f1  >mp..27.9........<
+0000064 d3 7c d7 5a                                      >.|.Z<
+0000068
+
+--- 3. Codificação física muda com o tamanho (o tipo lógico não muda)
+# limiares atuais:
+redis> CONFIG GET hash-max-listpack-*
+1) "hash-max-listpack-entries"
+2) "512"
+3) "hash-max-listpack-value"
+4) "64"
+# a) hash com 513 campos (> hash-max-listpack-entries=512) vira hashtable
+redis> HLEN h:muitos
+(integer) 512
+redis> OBJECT ENCODING h:muitos
+"listpack"
+redis> MEMORY USAGE h:muitos
+(integer) 4407
+redis> HLEN h:muitos
+(integer) 513
+redis> OBJECT ENCODING h:muitos
+"hashtable"
+redis> MEMORY USAGE h:muitos
+(integer) 27148
+# b) um valor com 65 B (> 64) também converte o hash inteiro
+redis> HSET h:longo estacao A320 obs xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+(integer) 2
+redis> OBJECT ENCODING h:longo
+"hashtable"
+# c) o mesmo valor 27.9 guardado como STRING
+redis> SET s:int 27
+OK
+redis> OBJECT ENCODING s:int
+"int"
+redis> SET s:float 27.9
+OK
+redis> OBJECT ENCODING s:float
+"embstr"
+redis> MEMORY USAGE s:float
+(integer) 40
+redis> SET s:longo yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+OK
+redis> OBJECT ENCODING s:longo
+"raw"
+
+--- 4. No disco: o AOF guarda o COMANDO (RESP), não a estrutura
+$ ls -l /data/appendonlydir && cat /data/appendonlydir/appendonly.aof.manifest
+total 32
+-rw------- 1 redis redis    88 Dec  2 20:29 appendonly.aof.1.base.rdb
+-rw------- 1 redis redis 24332 Dec  2 20:29 appendonly.aof.1.incr.aof
+-rw------- 1 redis redis   102 Dec  2 20:29 appendonly.aof.manifest
+file appendonly.aof.1.base.rdb seq 1 type b
+file appendonly.aof.1.incr.aof seq 1 type i startoffset 0
+$ grep -a -B4 -A13 'inmet:A320' /data/appendonlydir/appendonly.aof.*.incr.aof | head -18 | cat -A | cut -c1-60
+*8^M$
+$4^M$
+HSET^M$
+$24^M$
+inmet:A320:2026-11-12T10^M$
+$7^M$
+estacao^M$
+$4^M$
+A320^M$
+$2^M$
+ts^M$
+$16^M$
+2026-11-12T10:00^M$
+$4^M$
+temp^M$
+$4^M$
+27.9^M$
+*4^M$
+
+--- 5. Após BGREWRITEAOF o arquivo base é um RDB: agora sim, o listpack serializado
+redis> BGREWRITEAOF
+Background append only file rewriting started
+$ ls -l /data/appendonlydir && cat /data/appendonlydir/appendonly.aof.manifest
+total 12
+-rw------- 1 redis redis 4141 Dec  2 20:29 appendonly.aof.2.base.rdb
+-rw------- 1 redis redis    0 Dec  2 20:29 appendonly.aof.2.incr.aof
+-rw------- 1 redis redis  104 Dec  2 20:29 appendonly.aof.manifest
+file appendonly.aof.2.base.rdb seq 2 type b
+file appendonly.aof.2.incr.aof seq 2 type i startoffset 519
+$ f=$(ls /data/appendonlydir/*.base.rdb); head -c 9 $f; echo "   <- cabeçalho RDB"; od -A d -t x1z -v $f | grep -B1 -A3 "A320"| head -12
+REDIS0012   <- cabeçalho RDB
+0000096 01 79 79 e0 20 00 01 79 79 10 18 69 6e 6d 65 74  >.yy. ..yy..inmet<
+0000112 3a 41 33 32 30 3a 32 30 32 36 2d 31 31 2d 31 32  >:A320:2026-11-12<
+0000128 54 31 30 38 38 00 00 00 06 00 87 65 73 74 61 63  >T1088......estac<
+0000144 61 6f 08 84 41 33 32 30 05 82 74 73 03 90 32 30  >ao..A320..ts..20<
+0000160 32 36 2d 31 31 2d 31 32 54 31 30 3a 30 30 11 84  >26-11-12T10:00..<
+0000176 74 65 6d 70 05 84 32 37 2e 39 05 ff 00 05 73 3a  >temp..27.9....s:<
+0000192 69 6e 74 c0 1b 04 07 68 3a 6c 6f 6e 67 6f 02 03  >int....h:longo..<
+0000208 6f 62 73 c3 09 40 41 01 78 78 e0 34 00 01 78 78  >obs..@A.xx.4..xx<
+0000224 07 65 73 74 61 63 61 6f 04 41 33 32 30 04 08 68  >.estacao.A320..h<
+0000240 3a 6d 75 69 74 6f 73 42 01 04 63 32 38 38 c1 20  >:muitosB..c288. <
+0000256 01 04 63 34 38 34 c1 e4 01 03 63 34 35 c0 2d 04  >..c484....c45.-.<
+0000272 63 34 32 33 c1 a7 01 04 63 32 37 39 c1 17 01 04  >c423....c279....<

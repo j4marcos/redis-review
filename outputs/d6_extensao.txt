@@ -1,0 +1,111 @@
+
+==================================================================
+D6 — Extensões: Time Series e Query Engine
+==================================================================
+redis> FLUSHALL
+OK
+
+--- 1. Série temporal da A320 com retenção, labels e regra de downsampling
+redis> TS.CREATE inmet:A320:temp RETENTION 604800000 DUPLICATE_POLICY LAST LABELS estacao A320 grandeza temp uf PB
+OK
+redis> TS.CREATE inmet:A320:temp:1h LABELS estacao A320 grandeza temp agg max
+OK
+redis> TS.CREATERULE inmet:A320:temp inmet:A320:temp:1h AGGREGATION max 3600000
+OK
+
+--- 2. Grava e busca IMEDIATAMENTE (mesma conexão, comando seguinte)
+redis> TS.ADD inmet:A320:temp 1794488400000 27.9
+(integer) 1794488400000
+redis> TS.MRANGE - + FILTER estacao=A320 grandeza=temp
+1) 1) "inmet:A320:temp"
+   2) (empty array)
+   3) 1) 1) (integer) 1794488400000
+         2) 27.9
+2) 1) "inmet:A320:temp:1h"
+   2) (empty array)
+   3) (empty array)
+redis> TS.ADD inmet:A320:temp 1794488400000 28.4
+(integer) 1794488400000
+redis> TS.GET inmet:A320:temp
+1) (integer) 1794488400000
+2) 28.4
+# a série agregada só recebe o balde quando ele FECHA (chega amostra da hora seguinte):
+redis> TS.RANGE inmet:A320:temp:1h - +
+(empty array)
+redis> TS.ADD inmet:A320:temp 1794490200000 29.1
+(integer) 1794490200000
+redis> TS.ADD inmet:A320:temp 1794492000000 27.0
+(integer) 1794492000000
+redis> TS.RANGE inmet:A320:temp:1h - +
+1) 1) (integer) 1794488400000
+   2) 29.1
+redis> TS.QUERYINDEX uf=PB
+1) "inmet:A320:temp"
+
+--- 3. Onde a série mora: chunks comprimidos na RAM, na própria chave
+errors: 0, replies: 9999
+totalSamples	10002
+memoryUsage	80752
+retentionTime	604800000
+chunkCount	17
+chunkSize	4096
+chunkType	compressed
+duplicatePolicy	last
+redis> MEMORY USAGE inmet:A320:temp
+(integer) 80792
+redis> TS.RANGE inmet:A320:temp - + AGGREGATION avg 3600000 COUNT 3
+1) 1) (integer) 1794488400000
+   2) 28.75
+2) 1) (integer) 1794492000000
+   2) 24.97118644067796
+3) 1) (integer) 1794495600000
+   2) 24.805
+redis> TS.MRANGE - + COUNT 2 FILTER uf=PB grandeza=temp GROUPBY estacao REDUCE max
+1) 1) "estacao=A320"
+   2) (empty array)
+   3) 1) 1) (integer) 1794488400000
+         2) 28.4
+      2) 1) (integer) 1794490200000
+         2) 29.1
+
+--- 4. Query Engine: índice secundário sobre HASH, atualizado na mesma operação
+redis> FT.CREATE idx:inmet ON HASH PREFIX 1 inmet: LANGUAGE portuguese SCHEMA estacao TAG temp NUMERIC SORTABLE obs TEXT
+OK
+redis> HSET inmet:A320:2026-11-12T10 estacao A320 ts 2026-11-12T10:00 temp 27.9 obs ceu nublado com chuva fraca
+(integer) 4
+redis> FT.SEARCH idx:inmet @estacao:{A320} @temp:[27.9 27.9] RETURN 1 temp
+1) (integer) 1
+2) "inmet:A320:2026-11-12T10"
+3) 1) "temp"
+   2) "27.9"
+redis> HSET inmet:A320:2026-11-12T10 temp 28.4
+(integer) 0
+redis> FT.SEARCH idx:inmet @temp:[27.9 27.9] NOCONTENT
+1) (integer) 0
+redis> FT.SEARCH idx:inmet @temp:[28 29] chuvas RETURN 1 temp
+1) (integer) 1
+2) "inmet:A320:2026-11-12T10"
+3) 1) "temp"
+   2) "28.4"
+redis> DEL inmet:A320:2026-11-12T10
+(integer) 1
+redis> FT.SEARCH idx:inmet * NOCONTENT
+1) (integer) 0
+FT.INFO -> num_docs=0 max_doc_id=2 num_terms=8 total_index_memory_sz_mb=0.01679229736328125 percent_indexed=1 
+
+--- 5. O índice mora só na RAM: o AOF guarda FT.CREATE + os HSET, nunca o índice
+errors: 0, replies: 20000
+comandos FT.* registrados no AOF:
+_FT._CREATEIFNX idx:inmet ON HASH PREFIX 1 inmet: LANGUAGE portuguese SCHEMA estacao TAG temp NUMERIC SORTABLE obs TEXT
+FT.INFO antes do restart -> num_docs=20000 max_doc_id=20002 num_terms=8 total_index_memory_sz_mb=3.697150230407715 percent_indexed=1 
+$ docker compose restart redis
+1:M 02 Dec 2026 20:30:37.957 * <search> Successfully created index idx:inmet
+1:M 02 Dec 2026 20:30:38.034 * DB loaded from incr file appendonly.aof.10.incr.aof: 0.087 seconds
+1:M 02 Dec 2026 20:30:38.034 * DB loaded from append only file: 0.088 seconds
+1:M 02 Dec 2026 20:30:38.036 * Ready to accept connections tcp
+1:M 02 Dec 2026 20:30:38.037 * <search> Scanning index idx:inmet in background
+FT.INFO logo após o restart -> num_docs=20000 max_doc_id=40002 num_terms=8 total_index_memory_sz_mb=4.684120178222656 percent_indexed=1 
+redis> FT.SEARCH idx:inmet @temp:[29.6 29.6] LIMIT 0 0
+1) (integer) 285
+# não existe arquivo de índice: no restart a definição é recriada e cada HSET reexecutado do AOF
+# reindexa o documento (max_doc_id dobra); uma varredura em background confere o keyspace.

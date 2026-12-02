@@ -1,0 +1,41 @@
+
+==================================================================
+D5 — Posição RUM (Read / Update / Memory)
+==================================================================
+tamanho lógico de uma leitura (CSV 'A320,2026-11-12T10:00,27.9'): 26 B
+
+--- M — Amplificação de espaço: 100000 leituras como HASH (1 chave por leitura)
+errors: 0, replies: 100000
+redis> MEMORY USAGE inmet:A320:000000000042
+(integer) 98
+redis> OBJECT ENCODING inmet:A320:000000000042
+"listpack"
+used_memory: +11951224 B -> 119.5 B por leitura  | amplificação de espaço (RAM/lógico) = 4.6x
+disco (AOF base RDB após rewrite): 8400097 B -> 84.0 B por leitura = 3.23x o lógico
+mem_fragmentation_ratio:2.76
+
+--- M — mesma carga como UMA série temporal (chunks comprimidos estilo Gorilla)
+errors: 0, replies: 100000
+totalSamples	100000
+memoryUsage	789880
+chunkCount	169
+chunkSize	4096
+chunkType	compressed
+7.90 B por amostra (timestamp 8 B + double 8 B = 16 B brutos) = 0.30x o CSV lógico
+
+--- U — Amplificação de escrita: 100000 updates de temp (4 B lógicos cada)
+errors: 0, replies: 100000
+AOF: +6400000 B -> 64.0 B por update  (amplificação 16.0x sobre 4 B de valor)
+/proc/1/io write_bytes: +6406144 B -> 64.1 B por update (bytes que chegaram ao dispositivo)
+/proc/1/io wchar     : +6800993 B -> 68.0 B por update (inclui respostas no socket)
+aof_delayed_fsync:0
+# na memória o update é in-place (mesmos bytes do listpack); o custo extra é só o append no log.
+
+--- R — Amplificação de leitura: 100000 HGET aleatórios
+$ redis-benchmark -n 100000 -r 100000 -q HGET inmet:A320:__rand_int__ temp
+HGET inmet:A320:__rand_int__ temp: 213219.61 requests per second, p50=0.135 msec
+/proc/1/io read_bytes durante as leituras: +0 B  (0 = nenhuma página lida do disco)
+cmdstat_hget:calls=100000,usec=43016,usec_per_call=0.43,rejected_calls=0,failed_calls=0
+keyspace_hits:100000
+keyspace_misses:0
+# cada leitura = 1 lookup no dict (O(1)) + varredura de 3 pares no listpack; nenhuma página, nenhum índice.
